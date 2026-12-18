@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **An open Codex no longer blocks every change.** A Codex started in a terminal hides which
+  session it holds; lethe then refused to change any session, Claude Code ones included. Now it
+  only skips Codex sessions, with the reason, and changes the rest of the selection;
+  `--trust-idle` lets through those that the Codex neither names on its command line nor wrote
+  to since it started. A Claude Code process whose open
+  files cannot be listed no longer blocks anything when it registered its session.
+  Exit status: when every selected session is left alone this way, lethe now says "Nothing to
+  do." and exits 0, as for other protected sessions (it used to exit 1).
+
 ## 0.8.3 — 2026-11-21
 
 - Faster picker reloads with thousands of sessions: the index is no longer rechecked when

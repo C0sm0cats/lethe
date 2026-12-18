@@ -590,6 +590,7 @@ pid, fd = pty.fork()
 if pid == 0:
     os.execv(lethe, [lethe] + sys.argv[4:])
 buf, held, sent, back = b"", None, False, False
+answered = 0
 while select.select([fd], [], [], 30)[0]:
     try:
         data = os.read(fd, 4096)
@@ -598,6 +599,10 @@ while select.select([fd], [], [], 30)[0]:
     if not data:
         break
     buf += data
+    if action == "replyall" and buf.count(b"[y/N]") > answered:
+        answered = buf.count(b"[y/N]")
+        os.write(fd, path.encode() + b"\n")
+        continue
     if not sent and b"[y/N]" in buf:
         if action == "open":
             held = open(path)
@@ -686,26 +691,114 @@ if command -v python3 >/dev/null 2>&1; then
         '[[ $out == *"Delete them permanently?"*Cancelled* && -d $entry ]]' "$out"
 fi
 
-# An agent process of ours whose /proc/PID/fd cannot be read (not dumpable, as
-# in a sandbox) may hold any session open: nothing is changed.
+# Agent processes of ours whose /proc/PID/fd cannot be read (Codex makes itself
+# non-dumpable): each only puts its own agent's sessions at risk.
 if [[ $(uname -s) == Linux ]] && command -v python3 >/dev/null 2>&1; then
-    reset_fixture
-    python3 - "$(codex_file "$A" 0)" "$WORK/blind.ready" <<'BLIND' &
+    # start_blind NAME WRITE_TO|"" ARG... — a non-dumpable NAME process, which
+    # appends to WRITE_TO once started; sets blind to its pid.
+    start_blind() {
+        rm -f "$WORK/blind.ready"
+        python3 - "$WORK/blind.ready" "$@" <<'BLIND' &
 import ctypes, sys, time
-keep = open(sys.argv[1])
 libc = ctypes.CDLL(None)
-libc.prctl(15, b"codex", 0, 0, 0)  # PR_SET_NAME
+libc.prctl(15, sys.argv[2].encode(), 0, 0, 0)  # PR_SET_NAME
 libc.prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE 0: /proc/PID/fd becomes unreadable
-open(sys.argv[2], "w").close()
+time.sleep(1.1)
+if sys.argv[3]:
+    with open(sys.argv[3], "a") as f: f.write("\n")
+open(sys.argv[1], "w").close()
 time.sleep(30)
 BLIND
-    blind=$!
-    for _ in $(seq 100); do [[ ! -e $WORK/blind.ready ]] || break; sleep 0.05; done
+        blind=$!
+        for _ in $(seq 100); do [[ ! -e $WORK/blind.ready ]] || break; sleep 0.05; done
+    }
+    stop_blind() {
+        kill "$blind" 2>/dev/null || true
+        wait "$blind" 2>/dev/null || true
+    }
+
+    # By default, a Codex open in a terminal keeps every Codex session from
+    # changing (deleting one is permanent), but not the Claude Code ones.
+    reset_fixture
+    start_blind codex ""
     out=$("$LETHE" delete -y "$B" 2>&1) || true
-    kill "$blind" 2>/dev/null || true
-    wait "$blind" 2>/dev/null || true
-    check "an agent whose open files cannot be listed: nothing changes" \
-        '[[ $out == *"cannot list the open files of agent process(es) $blind"*"nothing changed"* ]] && codex_exists "$B" && codex_exists "$A"' "$out"
+    out2=$("$LETHE" archive -y "$B" 2>&1) || true
+    out3=$("$LETHE" delete -y "$G" 2>&1) || true
+    mkdir -p "$WORK/nops"
+    printf '#!/bin/sh\nexit 1\n' >"$WORK/nops/ps"
+    chmod +x "$WORK/nops/ps"
+    out4=$(PATH=$WORK/nops:$PATH "$LETHE" delete -y "$B" 2>&1) || true
+    stop_blind
+    check "a blind Codex: without ps, it is still named by its pid" \
+        '[[ $out4 == *"Codex is open (pid $blind)"*"Nothing to do"* ]] && codex_exists "$B"' "$out4"
+    check "a blind Codex: no Codex session changes, and --trust-idle is suggested" \
+        '[[ $out == *"Codex is open (pid $blind"*"pass --trust-idle"*"Nothing to do"* && $out2 == *"Nothing to do"* ]] && codex_exists "$B" && ! archived "$B"' "$out"$'\n'"$out2"
+    check "a blind Codex does not keep Claude Code sessions from changing" '[[ ! -e $CPROJ/$G.jsonl ]]' "$out3"
+
+    # Codex and Claude Code sessions together: only the Codex ones are left alone,
+    # and a dry run shows that plan without asking anything.
+    reset_fixture
+    start_blind codex ""
+    dry=$("$LETHE" delete -n "$B" "$G" 2>&1 </dev/null) || true
+    out=$("$LETHE" delete -y "$B" "$G" 2>&1) || true
+    stop_blind
+    check "a blind Codex, dry run: the plan shows the Codex session skipped, nothing is asked" \
+        '[[ $dry == *"Skipped 1 protected"*"hides which session it holds"*"Dry run"* && $dry != *"Go on anyway"* ]]' "$dry"
+    check "a blind Codex, mixed selection: the Claude Code session changes, the Codex one is kept" \
+        'codex_exists "$B" && [[ ! -e $CPROJ/$G.jsonl ]]' "$out"
+
+    reset_fixture
+    start_blind codex "$(codex_file "$A" 0)"
+    out=$("$LETHE" delete -y --trust-idle "$A" "$B" "$G" 2>&1) || true
+    stop_blind
+    check "--trust-idle: the rollout a blind Codex wrote since it started is kept, the rest changes" \
+        'codex_exists "$A" && ! codex_exists "$B" && [[ ! -e $CPROJ/$G.jsonl ]]' "$out"
+
+    reset_fixture
+    start_blind codex "" resume "$D"
+    out=$("$LETHE" delete -y --trust-idle "$D" 2>&1) || true
+    stop_blind
+    check "--trust-idle: the session on a blind Codex's command line is kept" 'codex_exists "$D"' "$out"
+
+    # Interactively (Ctrl-D in the picker), lethe says which Codex is in the way
+    # and asks whether to go on as --trust-idle would.
+    reset_fixture
+    start_blind codex "$(codex_file "$A" 0)"
+    out=$(pty_answer reply n delete "$B")
+    kept=0
+    # shellcheck disable=SC2034 # read by check
+    ! codex_exists "$B" || kept=1
+    out2=$(pty_answer replyall y delete "$A" "$B")
+    stop_blind
+    check "a blind Codex, interactively: it is named and answering no changes nothing" \
+        '[[ $out == *"Codex is open (pid $blind"*"Go on anyway? [y/N]"*"Nothing to do"* ]] && ((kept))' "$out"
+    check "a blind Codex, interactively: answering yes spares only the sessions it holds" \
+        'codex_exists "$A" && ! codex_exists "$B"' "$out2"
+
+    # Resumed without naming the session (nothing is written to it before the
+    # next turn): which one it holds is unknown.
+    reset_fixture
+    start_blind codex "" resume --last
+    out=$("$LETHE" delete -y --trust-idle "$B" 2>&1) || true
+    stop_blind
+    check "--trust-idle: a blind Codex that resumed an unnamed session still keeps Codex sessions" \
+        '[[ $out == *"(pid $blind) hides which session it holds: close it to change this one"* && $out != *--trust-idle* ]] && codex_exists "$B"' "$out"
+
+    reset_fixture
+    start_blind claude ""
+    out=$("$LETHE" delete -y "$G" 2>&1) || true
+    out2=$("$LETHE" delete -y "$B" 2>&1) || true
+    stop_blind
+    check "a blind Claude Code without a registration: no Claude session changes" \
+        '[[ $out == *"(pid $blind) whose open files cannot be listed could hold it"* && -e $CPROJ/$G.jsonl ]]' "$out"
+    check "a blind Claude Code does not keep Codex sessions from changing" '! codex_exists "$B"' "$out2"
+
+    reset_fixture
+    start_blind claude ""
+    printf '{"pid":%d,"sessionId":"%s"}\n' "$blind" "$H" >"$CLAUDE_CONFIG_DIR/sessions/$blind.json"
+    out=$("$LETHE" delete -y "$G" 2>&1) || true
+    stop_blind
+    check "a blind Claude Code that registered its session blocks nothing else" '[[ ! -e $CPROJ/$G.jsonl ]]' "$out"
 fi
 
 reset_fixture

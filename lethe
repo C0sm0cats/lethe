@@ -923,6 +923,11 @@ readonly JQ_SIZES='
 
 declare -A OPEN=()
 OPEN_WARNING="" # set when running agents could not be fully inspected
+# Agent processes whose open files cannot be listed, by agent (codex, claude):
+# they only put that agent's sessions at risk. codex_idle: Codex processes whose
+# sessions were guessed (command line, rollouts written since they started),
+# which only --trust-idle accepts.
+declare -A BLIND=()
 BAD_JSON=()
 
 # Is PID alive, and (Linux) still the process that started at START?
@@ -974,16 +979,33 @@ stop_previews() {
 detect_open() {
     OPEN=()
     OPEN_WARNING=""
-    local target pid sid start fds=() name blind=()
+    BLIND=()
+    local target pid sid start fds=() name comm blind_codex=() blind_claude=()
     # Transcripts held open by a process (Codex keeps its rollout file open).
     if [[ -d /proc/self/fd ]]; then
         # An agent process of ours whose open files cannot be listed (hidepid,
         # sandbox) could hold a session we would not see.
+        # Codex only keeps Codex rollouts open and Claude Code only Claude
+        # transcripts (Codex runs its tools in child processes, which exec made
+        # dumpable again; what Claude Code reads in-process, it closes at once),
+        # so each only puts its own agent's sessions at risk.
         while IFS= read -r name; do
             name=${name%/comm}
-            [[ ! -O $name || -r $name/fd ]] || blind+=("${name#/proc/}")
+            [[ ! -O $name || -r $name/fd ]] && continue
+            { comm=$(<"$name/comm"); } 2>/dev/null || continue # ended meanwhile
+            if [[ $comm == codex* ]]; then
+                blind_codex+=("${name#/proc/}")
+            else
+                blind_claude+=("${name#/proc/}")
+            fi
         done < <(grep -s -l -E '^(codex|claude)' /proc/[0-9]*/comm || true)
-        ((${#blind[@]} == 0)) || OPEN_WARNING="cannot list the open files of agent process(es) ${blind[*]}"
+        for pid in "${blind_codex[@]}"; do
+            if ! blind_codex_sessions "$pid"; then
+                BLIND[codex]+="${BLIND[codex]:+ }$pid"
+            elif ((!O_TRUST_IDLE)) && [[ -d /proc/$pid ]]; then
+                BLIND[codex_idle]+="${BLIND[codex_idle]:+ }$pid"
+            fi
+        done
         if [[ ${1:-} == full ]]; then
             fds=(/proc/[0-9]*/fd)
         else
@@ -1011,10 +1033,14 @@ detect_open() {
     # Claude Code registers each running session in sessions/<pid>.json, and
     # each background job in jobs/<id>/state.json.
     local manifests=("$CLAUDE_DIR"/sessions/*.json) jobs=("$CLAUDE_DIR"/jobs/*/state.json) file
+    declare -A covered=()
     if [[ -f ${manifests[0]} ]]; then
         json_lines '[.pid, .sessionId, .procStart] | map(. // "" | tostring) | join($us)' "${manifests[@]}"
         while IFS=$US read -r pid sid start; do
-            if [[ -n $sid ]] && pid_alive "$pid" "$start"; then OPEN[$sid]=1; fi
+            if [[ -n $sid ]] && pid_alive "$pid" "$start"; then
+                OPEN[$sid]=1
+                covered[$pid]=1
+            fi
         done <<<"$REPLY"
         # sessions/<pid>.json: a bad one only matters while its process lives.
         for file in "${BAD_JSON[@]}"; do
@@ -1030,6 +1056,63 @@ detect_open() {
         done <<<"$REPLY"
         for file in "${BAD_JSON[@]}"; do salvage_open "$file"; done
     fi
+    # A Claude Code process that registered its session is not blind after all.
+    for pid in "${blind_claude[@]}"; do
+        [[ -n ${covered[$pid]+x} || ! -d /proc/$pid ]] || BLIND[claude]+="${BLIND[claude]:+ }$pid"
+    done
+}
+
+# blind_codex_sessions PID — a Codex process whose open files cannot be listed
+# (Codex makes itself non-dumpable): mark open the session named on its command
+# line (codex resume ID) and every rollout written since it started. Fails, as
+# its session stays unknown, when it resumed a session its command line does not
+# name (codex resume --last: nothing is written to it before the next turn) or
+# when its start time cannot be read.
+# Not seen: a session resumed from inside Codex (/resume, the app server) and
+# left untouched since that process started.
+blind_codex_sessions() {
+    local pid=$1 arg stat fields btime="" tick start dirs=() file resumed="" named="" found=""
+    while IFS= read -r -d '' arg || [[ -n $arg ]]; do
+        if [[ $arg =~ ^$UUID_RE$ ]]; then
+            OPEN[$arg]=1
+            named=1
+        elif [[ $arg == resume ]]; then
+            resumed=1
+        fi
+    done 2>/dev/null <"/proc/$pid/cmdline" || true
+    # Ended meanwhile: it holds nothing.
+    { stat=$(<"/proc/$pid/stat"); } 2>/dev/null || { [[ ! -d /proc/$pid ]] && return 0 || return 1; }
+    [[ -z $resumed || -n $named ]] || return 1
+    read -ra fields <<<"${stat##*) }"
+    [[ ${fields[19]:-} =~ ^[0-9]+$ ]] || return 1
+    while read -r arg start; do [[ $arg != btime ]] || btime=$start; done </proc/stat
+    tick=$(getconf CLK_TCK 2>/dev/null) || return 1
+    [[ $btime =~ ^[0-9]+$ && $tick =~ ^[1-9][0-9]*$ ]] || return 1
+    # A few seconds early: start times are rounded and clocks drift.
+    start=$((btime + fields[19] / tick - 5))
+    for file in "$CODEX_SESS_REAL" "$CODEX_ARCH_REAL"; do [[ ! -d $file ]] || dirs+=("$file"); done
+    ((${#dirs[@]})) || return 0
+    # The last entry, a lone /, says that find succeeded (-newermt is not in
+    # every find): without it, nothing is known.
+    while IFS= read -r -d '' file; do
+        if [[ $file == / ]]; then found=1; else mark_open_path "$file"; fi
+    done < <(find "${dirs[@]}" -type f \( -name 'rollout-*.jsonl' -o -name 'rollout-*.jsonl.zst' \) \
+        -newermt "@$start" -print0 2>/dev/null && printf '/\0')
+    [[ -n $found ]]
+}
+
+# blind_reason AGENT — REPLY: why this agent's sessions are left alone, when a
+# process whose open files cannot be listed could hold one of them.
+blind_reason() {
+    REPLY=""
+    if [[ $1 == codex && -n ${BLIND[codex]:-} ]]; then
+        REPLY="a Codex open in a terminal (pid ${BLIND[codex]// /, }) hides which session it holds: close it to change this one"
+    elif [[ $1 == codex && -n ${BLIND[codex_idle]:-} ]]; then
+        REPLY="a Codex open in a terminal (pid ${BLIND[codex_idle]// /, }) hides which session it holds: close it, or pass --trust-idle"
+    elif [[ $1 == claude && -n ${BLIND[claude]:-} ]]; then
+        REPLY="a Claude Code process (pid ${BLIND[claude]// /, }) whose open files cannot be listed could hold it"
+    fi
+    [[ -n $REPLY ]]
 }
 
 # json_lines FILTER FILE... — REPLY: what FILTER prints for these files; BAD_JSON:
@@ -1075,7 +1158,7 @@ F_IDLE="" F_PROJECT=""
 F_EMPTY=0 F_MISSING=0 F_ORPHANS=0 F_KEEP="" F_ALL=0
 F_DIRS=() F_IDS=()
 FILTER_ARGS=() # filters as given (minus agent and status), replayed by the picker on reload
-O_YES=0 O_DRY=0 O_JSON=0 O_IDS=0 O_FORCE=0 O_SORT=recent O_BRANCHES=active O_SUBAGENTS=hidden
+O_YES=0 O_DRY=0 O_JSON=0 O_IDS=0 O_FORCE=0 O_TRUST_IDLE=0 O_SORT=recent O_BRANCHES=active O_SUBAGENTS=hidden
 
 reset_filters() {
     F_AGENT="" F_STATUS="" F_OLDER="" F_NEWER="" F_MODE="" F_PROVIDER="" F_GREP="" F_IDLE="" F_PROJECT=""
@@ -1262,6 +1345,7 @@ parse_args() {
                 ;;
             --all) allow all && F_ALL=1 ;;
             --force) allow force && O_FORCE=1 ;;
+            --trust-idle) allow force && O_TRUST_IDLE=1 ;;
             -y | --yes) allow yes && O_YES=1 ;;
             -n | --dry-run) allow dry && O_DRY=1 ;;
             --json) allow json && O_JSON=1 ;;
@@ -3991,6 +4075,33 @@ run_action() {
         printf '%s: %s; nothing changed, as an open session could be missed.\n' "$PROG" "$OPEN_WARNING" >&2
         return 1
     fi
+    # A Codex open in a terminal hides which session it holds: its sessions are
+    # left alone (see blind_reason), the rest goes on. When its session could be
+    # guessed, say which Codex is in the way and offer to go on as --trust-idle.
+    if ((${#codex_active[@]} + ${#codex_archived[@]})) && [[ -n ${BLIND[codex_idle]:-} && -z ${BLIND[codex]:-} ]]; then
+        local pid tty since
+        for pid in ${BLIND[codex_idle]}; do
+            # (ps may be missing, or the process gone: the pid alone is shown)
+            tty="" since=""
+            read -r tty since < <(LC_ALL=C ps -o tty=,lstart= -p "$pid" 2>/dev/null || true) || true
+            [[ $tty != "?" ]] || tty=""
+            printf '%sCodex is open (pid %s%s%s)%s\n' "$C_YELLOW" "$pid" \
+                "${tty:+, $tty}" "${since:+, since $since}" "$C_RESET" >&2
+        done
+        printf 'It hides which session it holds: closing it is the safe way to change Codex\n' >&2
+        printf 'sessions. Going on leaves alone the sessions it names on its command line or\n' >&2
+        printf 'has written to since it started, but not one it resumed from inside and has\n' >&2
+        printf 'not written to yet (--trust-idle does the same).\n' >&2
+        if ((!O_YES && !O_DRY)) && (exec </dev/tty) 2>/dev/null && confirm "Go on anyway?"; then
+            O_TRUST_IDLE=1
+            detect_open full
+            if [[ -n $OPEN_WARNING ]]; then
+                printf '%s: %s; nothing changed, as an open session could be missed.\n' "$PROG" "$OPEN_WARNING" >&2
+                return 1
+            fi
+        fi
+        printf '\n' >&2
+    fi
 
     # Protection: open or recent sessions, children of open sessions, and the
     # whole subagent tree of any protected session.
@@ -4003,6 +4114,7 @@ run_action() {
         [[ -z $state ]] || RECENT_NOW[$id]=1
         # Pinned in Codex: kept by any cleanup, changed only when named.
         ((!pinned || explicit)) || SKIP[$id]="pinned in Codex (name it to change it)"
+        if blind_reason "$agent"; then SKIP[$id]=$REPLY; fi
         PLAN_AGENT[$id]=$agent
         PLAN_PATH[$id]=$path
         PLAN_SIZE[$id]=$((size < 0 ? 0 : size))
@@ -4155,6 +4267,12 @@ run_action() {
             detect_open full
             stop_open_trees
             checked=$SECONDS
+        fi
+        if [[ -z ${OPEN[$id]+x} && -z $OPEN_WARNING ]] && blind_reason "${PLAN_AGENT[$id]}"; then
+            printf '%s◉ %s skipped: %s%s\n' "$C_GREEN" "$id" "$REPLY" "$C_RESET" >&2
+            tree_stop[${PLAN_ROOT[$id]}]=1
+            skipped_now=$((skipped_now + 1))
+            continue
         fi
         if [[ -n ${OPEN[$id]+x} || -n $OPEN_WARNING ]]; then
             printf '%s◉ %s was opened meanwhile, skipped%s\n' "$C_GREEN" "$id" "$C_RESET" >&2
@@ -5209,7 +5327,7 @@ _lethe() {
             list | ls) COMPREPLY=($(compgen -W "$filters --sort --json --ids --subagents" -- "$cur")) ;;
             pick) COMPREPLY=($(compgen -W "$filters --sort --subagents" -- "$cur")) ;;
             stats) COMPREPLY=($(compgen -W "$filters" -- "$cur")) ;;
-            *) COMPREPLY=($(compgen -W "$filters --dry-run --yes --force --all" -- "$cur")) ;;
+            *) COMPREPLY=($(compgen -W "$filters --dry-run --yes --force --trust-idle --all" -- "$cur")) ;;
         esac
     elif [[ -n $cur ]]; then
         case $cmd in
@@ -5236,9 +5354,10 @@ Usage:
   $PROG export ID [--all-branches] [--subagents]   as Markdown, on stdout
   $PROG resume ID                        reopen it in its agent and directory
   $PROG fork   ID                        continue in a copy, original untouched
-  $PROG delete    (FILTERS | ID...) [-n] [-y] [--force]
-  $PROG archive   (FILTERS | ID...) [-n] [-y]      Codex only
-  $PROG unarchive (FILTERS | ID...) [-n] [-y]      Codex only
+  $PROG delete    (FILTERS | ID...) [-n] [-y] [--force] [--trust-idle]
+  $PROG archive   (FILTERS | ID...) [-n] [-y] [--force] [--trust-idle]
+  $PROG unarchive (FILTERS | ID...) [-n] [-y] [--force] [--trust-idle]
+                                         archive, unarchive: Codex only
   $PROG trash [list | restore ID... | empty [--older-than D] [-n] [-y]]
   $PROG completion bash|zsh              e.g. source <($PROG completion zsh)
 
@@ -5265,6 +5384,9 @@ Options:
   -n, --dry-run           show what would change and exit
   -y, --yes               do not ask for confirmation
       --force             include sessions active in the last 10 minutes
+      --trust-idle        with a Codex open in a terminal: change Codex
+                          sessions it neither names nor wrote to since it
+                          started (it hides which one it holds)
       --all               allow delete/archive without any filter
       --sort ORDER        recent (default), size (biggest first) or oldest
       --json, --ids       list output formats
@@ -5277,6 +5399,8 @@ Options:
 Safety:
   Sessions open in a running Claude Code or Codex (◉) are never modified, nor
   are sessions active in the last 10 minutes (◔) unless --force is given.
+  A Codex open in a terminal hides which session it holds: Codex sessions
+  are then left alone unless --trust-idle is given.
   Each session is checked again right before it is changed, and left alone
   if it was opened or written to since the plan was shown.
   Sessions pinned in Codex are skipped by filters; name them to change them.
