@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.4 — 2026-12-18
 
 - **An open Codex no longer blocks every change.** A Codex started in a terminal hides which
   session it holds; lethe then refused to change any session, Claude Code ones included. Now it
