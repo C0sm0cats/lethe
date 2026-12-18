@@ -2,7 +2,7 @@
 # https://wiki.archlinux.org/title/AUR_submission_guidelines. On a new release,
 # update pkgver and sha256sums (updpkgsums), then makepkg --printsrcinfo > .SRCINFO.
 pkgname=lethe
-pkgver=0.8.3
+pkgver=0.8.4
 pkgrel=1
 pkgdesc='Browse, resume and forget your Claude Code and Codex sessions'
 arch=('any')
@@ -10,7 +10,7 @@ url='https://github.com/C0sm0cats/lethe'
 license=('MIT')
 depends=('bash' 'fzf' 'jq' 'sqlite' 'zstd')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('af563e876f5e8bbdd34d9e247cd6db593028d0a430f0d5f7bb69d1e714e540d8')
+sha256sums=('c8b194cc61a7b1d97a699885949dbf2e09c7eb3c32b58d20823e8354b2151fa8')
 
 package() {
     cd "$pkgname-$pkgver"

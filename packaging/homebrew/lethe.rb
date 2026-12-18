@@ -4,8 +4,8 @@
 class Lethe < Formula
   desc "Browse, resume and forget your Claude Code and Codex sessions"
   homepage "https://github.com/C0sm0cats/lethe"
-  url "https://github.com/C0sm0cats/lethe/archive/refs/tags/v0.8.3.tar.gz"
-  sha256 "af563e876f5e8bbdd34d9e247cd6db593028d0a430f0d5f7bb69d1e714e540d8"
+  url "https://github.com/C0sm0cats/lethe/archive/refs/tags/v0.8.4.tar.gz"
+  sha256 "c8b194cc61a7b1d97a699885949dbf2e09c7eb3c32b58d20823e8354b2151fa8"
   license "MIT"
 
   depends_on "bash"
